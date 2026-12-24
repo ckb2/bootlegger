@@ -8,6 +8,7 @@ struct CommandLineOptions {
     var bitRateKilobits = 256
     var toleranceSeconds = 3.0
     var groupIntoFolders = true
+    var playlist: String?
     var keepIncomplete = false
     var trimSilence = true
     var lookUpMissingTags = true
@@ -25,6 +26,8 @@ struct CommandLineOptions {
           -t, --tolerance <sec>  How far a recording may differ from the track's
                                  reported length before it counts as incomplete
                                  and is discarded (default: 3)
+          -p, --playlist <name>  Write into one folder of this name, numbered in
+                                 the order recorded instead of by album
               --flat             Write into one folder instead of Artist/Album/
               --keep-incomplete  Save skipped or scrubbed tracks instead of
                                  discarding them
@@ -65,6 +68,12 @@ struct CommandLineOptions {
                     throw BootleggerError.invalidArgument("tolerance must be ≥ 0, got “\(raw)”")
                 }
                 options.toleranceSeconds = value
+            case "-p", "--playlist":
+                let name = try nextValue("--playlist")
+                guard !name.trimmingCharacters(in: .whitespaces).isEmpty, !name.hasPrefix("-") else {
+                    throw BootleggerError.invalidArgument("--playlist needs a name, got “\(name)”")
+                }
+                options.playlist = name
             case "--flat":
                 options.groupIntoFolders = false
             case "--keep-incomplete":
@@ -83,6 +92,9 @@ struct CommandLineOptions {
                     "unknown option “\(unknown)” — run with --help")
             }
             index += 1
+        }
+        if options.playlist != nil, !options.groupIntoFolders {
+            throw BootleggerError.invalidArgument("use either --playlist or --flat, not both")
         }
         return options
     }

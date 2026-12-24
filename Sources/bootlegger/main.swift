@@ -21,6 +21,7 @@ do {
             bitRate: options.bitRateKilobits * 1000,
             toleranceSeconds: options.toleranceSeconds,
             groupIntoFolders: options.groupIntoFolders,
+            playlist: options.playlist,
             keepIncomplete: options.keepIncomplete,
             trimSilence: options.trimSilence,
             lookUpMissingTags: options.lookUpMissingTags,

@@ -77,6 +77,8 @@ bootlegger [options]
   -t, --tolerance <sec>  How far a recording may differ from the track's
                          reported length before it counts as incomplete
                          and is discarded (default: 3)
+  -p, --playlist <name>  Write into one folder of this name, numbered in
+                         the order recorded instead of by album
       --flat             Write into one folder instead of Artist/Album/
       --keep-incomplete  Save skipped or scrubbed tracks instead of discarding
       --no-trim          Do not trim silence from the head and tail
@@ -86,6 +88,17 @@ bootlegger [options]
 ```
 
 Ctrl-C finishes the song in progress and flushes it before exiting.
+
+### Playlists
+
+```sh
+bootlegger --playlist "Road Trip"
+```
+
+saves every song into `~/Music/Bootlegger/Road Trip/` as `01 …`, `02 …`, in the
+order they were recorded, and sets the track number tag to match. Skipped songs do
+not use up a number, and running it again with the same name carries on from the
+last one. The name only labels the folder: start the playlist in Music yourself.
 
 ## Tags written
 

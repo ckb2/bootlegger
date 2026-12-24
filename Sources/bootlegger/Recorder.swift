@@ -17,6 +17,7 @@ final class Recorder: @unchecked Sendable {
         /// it is treated as a skipped or seeked track and discarded.
         var toleranceSeconds: Double = 3.0
         var groupIntoFolders: Bool = true
+        var playlist: String?
         var keepIncomplete: Bool = false
         var trimSilence: Bool = true
         /// Ask Apple's catalog for track numbers and years Music does not have.
@@ -77,7 +78,8 @@ final class Recorder: @unchecked Sendable {
         self.options = options
         self.music = try MusicClient()
         self.library = Library(
-            root: options.outputDirectory, groupIntoFolders: options.groupIntoFolders)
+            root: options.outputDirectory, groupIntoFolders: options.groupIntoFolders,
+            playlist: options.playlist)
         self.tap = ProcessTap(configuration: .init(bundleIdentifier: MusicClient.bundleIdentifier))
 
         try tap.prepare()
@@ -405,7 +407,8 @@ final class Recorder: @unchecked Sendable {
                 audio.tailTrim = trim.tail
             }
 
-            let metadata = Self.fillGaps(in: finished.metadata, lookUp: options.lookUpMissingTags)
+            let metadata = Self.fillGaps(
+                in: library.numbered(finished.metadata), lookUp: options.lookUpMissingTags)
             let destination = library.destination(for: metadata)
             do {
                 try SongEncoder(bitRate: options.bitRate)

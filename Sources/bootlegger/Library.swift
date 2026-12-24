@@ -5,10 +5,40 @@ struct Library {
     var root: URL
     /// `Album Artist/Album/01 Title.m4a` (`2-01 Title.m4a` on multi-disc albums), or a flat folder when false.
     var groupIntoFolders: Bool = true
+    /// When set, every song goes into one folder of this name, numbered in the
+    /// order it was recorded rather than by its place on its album.
+    var playlist: String?
+
+    private var playlistFolder: URL? {
+        playlist.map { root.appendingPathComponent(Self.sanitize($0, fallback: "Playlist")) }
+    }
+
+    /// In playlist mode, renumbers `track` to follow the last song in the folder.
+    ///
+    /// Call this only when about to save, so discarded songs do not use up a
+    /// number. Reading the folder lets a later session carry on the numbering.
+    func numbered(_ track: TrackMetadata) -> TrackMetadata {
+        guard let folder = playlistFolder else { return track }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        let last = names
+            .filter { $0.lowercased().hasSuffix(".m4a") }
+            .compactMap { Int($0.prefix { $0.isASCII && $0.isNumber }) }
+            .max() ?? 0
+
+        var result = track
+        result.trackNumber = last + 1
+        // The total is not known yet, and album disc numbers would upset the order.
+        result.trackCount = 0
+        result.discNumber = 0
+        result.discCount = 0
+        return result
+    }
 
     func destination(for track: TrackMetadata) -> URL {
         var directory = root
-        if groupIntoFolders {
+        if let playlistFolder {
+            directory = playlistFolder
+        } else if groupIntoFolders {
             directory =
                 directory
                 .appendingPathComponent(Self.sanitize(track.effectiveAlbumArtist, fallback: "Unknown Artist"))
