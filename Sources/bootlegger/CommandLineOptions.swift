@@ -23,7 +23,7 @@ struct CommandLineOptions {
         OPTIONS
           -o, --output <dir>     Where songs are written (default: ~/Music/Bootlegger)
           -b, --bitrate <kbps>   AAC bitrate (default: 256)
-          -t, --tolerance <sec>  How far a recording may differ from the track's
+          -t, --tolerance <sec>  How far a recording may fall short of the track's
                                  reported length before it counts as incomplete
                                  and is discarded (default: 3)
           -p, --playlist <name>  Write into one folder of this name, numbered in
