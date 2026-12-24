@@ -12,9 +12,26 @@ import OSLog
 /// Screen Recording permission is involved — only the audio-capture TCC prompt.
 final class ProcessTap {
     struct Configuration {
-        var bundleIdentifier: String
+        /// Every bundle ID whose audio is captured, mixed together. Browsers play
+        /// sound from helper processes, so a source is usually several of these.
+        var bundleIdentifiers: [String]
+        /// Core Audio process objects to tap on systems before macOS 26, where
+        /// taps cannot target bundle IDs. Empty means: look up the first bundle
+        /// ID's running app, as bootlegger always did for Music.
+        var processObjects: [AudioObjectID] = []
         /// A tap name shown in Audio MIDI Setup while the tap exists.
         var tapName: String = "bootlegger"
+
+        init(bundleIdentifier: String) {
+            bundleIdentifiers = [bundleIdentifier]
+        }
+
+        init(bundleIdentifiers: [String], processObjects: [AudioObjectID]) {
+            self.bundleIdentifiers = bundleIdentifiers
+            self.processObjects = processObjects
+        }
+
+        var label: String { bundleIdentifiers.joined(separator: ", ") }
     }
 
     /// A block invoked on Core Audio's realtime thread for every captured slice of
@@ -58,7 +75,7 @@ final class ProcessTap {
         let description = try makeTapDescription()
         try check(
             AudioHardwareCreateProcessTap(description, &tapID),
-            "create process tap for \(config.bundleIdentifier)")
+            "create process tap for \(config.label)")
 
         // The tap's format is decided by the driver, not by us: it matches the
         // stream the target app is feeding. Read it back rather than assuming.
@@ -184,10 +201,12 @@ final class ProcessTap {
         if #available(macOS 26.0, *) {
             // Targeting by bundle ID lets the tap survive Music.app quitting and
             // relaunching, which a PID-based tap cannot do.
-            description.bundleIDs = [config.bundleIdentifier]
+            description.bundleIDs = config.bundleIdentifiers
             description.isProcessRestoreEnabled = true
+        } else if !config.processObjects.isEmpty {
+            description.processes = config.processObjects
         } else {
-            let pid = try Self.processIdentifier(forBundleIdentifier: config.bundleIdentifier)
+            let pid = try Self.processIdentifier(forBundleIdentifier: config.bundleIdentifiers[0])
             description.processes = [try Self.audioProcessObject(for: pid)]
         }
         return description
