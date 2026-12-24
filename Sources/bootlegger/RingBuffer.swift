@@ -30,14 +30,16 @@ final class RingBuffer: @unchecked Sendable {
     var droppedSamples: Int { dropped.load(ordering: .relaxed) }
 
     /// Realtime-safe. Copies `count` samples in, dropping them all if they do not fit.
-    func write(_ source: UnsafePointer<Float>, count: Int) {
+    /// Returns whether they were accepted: dropped samples never reach the tape, so
+    /// the caller must not advance its clock for them.
+    func write(_ source: UnsafePointer<Float>, count: Int) -> Bool {
         let write = writeIndex.load(ordering: .relaxed)
         let read = readIndex.load(ordering: .acquiring)
 
         let used = write &- read
         guard capacity - used >= count else {
             dropped.wrappingAdd(count, ordering: .relaxed)
-            return
+            return false
         }
 
         let offset = write % capacity
@@ -48,6 +50,7 @@ final class RingBuffer: @unchecked Sendable {
         }
 
         writeIndex.store(write &+ count, ordering: .releasing)
+        return true
     }
 
     /// Consumer side. Hands the readable samples to `body` and advances past them.

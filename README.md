@@ -38,8 +38,9 @@ and crossfades there is no gap to find, and the position-derived anchor stands.
 **Why audio is kept on disk.** Captured audio is appended to a scratch file, and
 songs are cut out of it after the fact. That is what lets a cut land slightly
 *before* the moment bootlegger learned about it. The scratch file is compacted
-after every song, so a session lasting hours still uses only about one song's
-worth of disk, and none of it survives exit.
+after every song, and silence captured while Music is idle or paused is released
+as it goes, so a session lasting hours still uses only about one song's worth of
+disk, and none of it survives exit.
 
 **Discarding partials.** Music reports each track's true length. If a recording
 comes out more than a few seconds off that, the song was skipped, stopped or

@@ -8,10 +8,18 @@ SIGN_IDENTITY ?= -
 PREFIX ?= /usr/local
 BINARY := .build/release/bootlegger
 
-.PHONY: build release install uninstall clean run
+# The Command Line Tools keep Swift Testing's macros where `swift test` does not
+# look by default. Full Xcode needs no help, and has no such directory here.
+TESTING_PLUGINS := $(wildcard $(shell xcode-select -p)/usr/lib/swift/host/plugins/testing)
+TEST_FLAGS := $(if $(TESTING_PLUGINS),-Xswiftc -plugin-path -Xswiftc $(TESTING_PLUGINS))
+
+.PHONY: build test release install uninstall clean run
 
 build:
 	swift build
+
+test:
+	swift test $(TEST_FLAGS)
 
 release:
 	swift build -c release

@@ -41,7 +41,16 @@ final class Recorder: @unchecked Sendable {
     private let library: Library
     private let silence = SilenceFinder()
 
-    /// Frames the IOProc has captured. The recorder's master clock.
+    /// How far into a track its first event may arrive and still count as having
+    /// been heard from the start. Allows for late notifications.
+    static let lateStartLimitSeconds = 2.0
+    /// Recent audio kept while no song is pending: more than enough to reach back
+    /// to the start of a track whose notification arrives late.
+    static let idleLookbackSeconds = 10.0
+
+    /// Frames accepted into the ring, and so bound for the tape. The recorder's
+    /// master clock. Dropped frames are not counted, which keeps this and the
+    /// tape's own frame numbers in step.
     private let capturedFrames = AtomicCounter()
     private let shouldDrain = AtomicFlag(true)
 
@@ -51,6 +60,8 @@ final class Recorder: @unchecked Sendable {
     private var watchdog: DispatchSourceTimer?
     private var lastSeenFrame: Int64 = 0
     private var stallReported = false
+    private var skippedTrack: TrackMetadata.Identity?
+    private var holePunchFailed = false
 
     /// Encoding and compaction are serialised here so a compaction never runs
     /// while a song is still being read off the tape.
@@ -89,10 +100,10 @@ final class Recorder: @unchecked Sendable {
             let buffers = UnsafeMutableAudioBufferListPointer(
                 UnsafeMutablePointer(mutating: bufferList))
             guard let first = buffers.first, let data = first.mData else { return }
-            ring.write(
+            let accepted = ring.write(
                 data.assumingMemoryBound(to: Float.self),
                 count: Int(frames) * Int(first.mNumberChannels))
-            capturedFrames.add(Int64(frames))
+            if accepted { capturedFrames.add(Int64(frames)) }
         }
 
         let monitor = MusicEventMonitor(
@@ -120,6 +131,7 @@ final class Recorder: @unchecked Sendable {
         timer.schedule(deadline: .now() + 3, repeating: 3)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            self.reclaimScratch()
             let frame = self.capturedFrames.current
             defer { self.lastSeenFrame = frame }
 
@@ -138,6 +150,28 @@ final class Recorder: @unchecked Sendable {
         }
         timer.resume()
         watchdog = timer
+    }
+
+    /// Frees scratch audio no song will need. Finishing a song compacts the tape,
+    /// but the tap keeps delivering silence while Music is idle or paused, and
+    /// without this that would pile up until the next song ends.
+    private func reclaimScratch() {
+        let tape = self.tape
+        let recent = capturedFrames.current - Int64(Self.idleLookbackSeconds * sampleRate)
+
+        guard let song = pending else {
+            // Queued behind any song still being encoded, so it cannot cut one short.
+            workQueue.async { [weak self] in
+                let slack = Int64(Self.idleLookbackSeconds * tape.sampleRate)
+                if recent - tape.baseFrame > slack { self?.compact(before: recent) }
+            }
+            return
+        }
+        guard let pauseStart = song.pauseStart, recent > pauseStart, !holePunchFailed else { return }
+        do { try tape.punchHole(in: pauseStart..<recent) } catch {
+            holePunchFailed = true
+            Log.warn("scratch space will grow while paused: \(error)")
+        }
     }
 
     /// Finishes the song in progress, flushes the encode queue and tears down.
@@ -189,6 +223,18 @@ final class Recorder: @unchecked Sendable {
         let anchor = event.trackStartFrame(sampleRate: sampleRate)
 
         guard var song = pending else {
+            // Nothing pending and already well into the track: its start was never
+            // captured (bootlegger attached mid-song and it was then paused and
+            // resumed, say). The anchor would point at audio that is not this song.
+            guard Self.heardFromStart(position: event.position) else {
+                if skippedTrack != event.metadata.identity {
+                    skippedTrack = event.metadata.identity
+                    Log.info(
+                        "“\(event.metadata.title)” is already \(Self.format(event.position)) in — "
+                            + "waiting for the next track")
+                }
+                return
+            }
             begin(event.metadata, at: anchor)
             return
         }
@@ -255,6 +301,7 @@ final class Recorder: @unchecked Sendable {
 
         let joinLimit = silence.searchRadiusSeconds
         guard position <= joinLimit else {
+            skippedTrack = track.identity
             Log.info(
                 "“\(track.title)” is already \(Self.format(position)) in — "
                     + "waiting for the next track")
@@ -285,6 +332,7 @@ final class Recorder: @unchecked Sendable {
         }
         metadata.artwork = music.artwork()
 
+        skippedTrack = nil
         pending = PendingSong(metadata: metadata, startAnchor: anchor)
         Log.info("recording “\(metadata.title)” — \(metadata.artist)")
     }
@@ -319,15 +367,17 @@ final class Recorder: @unchecked Sendable {
             let radius = Int64(silence.searchRadiusSeconds * tape.sampleRate)
             self.waitForTape(upTo: min(endAnchor + radius, self.capturedFrames.current))
 
-            let start = silence.refine(boundary: finished.startAnchor, in: tape).startOfNext
-            let end = silence.refine(boundary: endAnchor, in: tape).endOfPrevious
-            guard end > start else {
+            guard
+                let span = Self.span(
+                    from: finished.startAnchor, to: endAnchor, silence: silence, tape: tape)
+            else {
                 Log.warn("“\(finished.metadata.title)” had no audio — skipped")
                 self.countDiscard()
+                self.compact(before: endAnchor - radius)
                 return
             }
 
-            var audio = SongAudio(ranges: Self.subtract(finished.pauses, from: start..<end))
+            var audio = SongAudio(ranges: Self.subtract(finished.pauses, from: span))
             let recorded = Double(audio.rawFrameCount) / tape.sampleRate
             let expected = finished.metadata.duration
 
@@ -368,8 +418,27 @@ final class Recorder: @unchecked Sendable {
         }
     }
 
+    /// Whether a track first heard of at `position` was captured from its beginning.
+    static func heardFromStart(position: TimeInterval) -> Bool {
+        position <= lateStartLimitSeconds
+    }
+
+    /// The stretch of tape a song occupies, or `nil` if there is none.
+    ///
+    /// Limited to audio the tape really holds. Anything outside reads back as
+    /// silence, and counting it would let a partial recording pass as complete.
+    static func span(
+        from startAnchor: Int64, to endAnchor: Int64, silence: SilenceFinder, tape: ScratchTape
+    ) -> Range<Int64>? {
+        let start = max(
+            tape.baseFrame, silence.refine(boundary: startAnchor, in: tape).startOfNext)
+        let end = min(
+            tape.framesWritten, silence.refine(boundary: endAnchor, in: tape).endOfPrevious)
+        return end > start ? start..<end : nil
+    }
+
     /// Why a recording should not be kept, or `nil` if it looks complete.
-    private static func completenessProblem(
+    static func completenessProblem(
         recorded: Double, expected: Double, sawSeek: Bool, tolerance: Double
     ) -> String? {
         guard expected > 0 else { return nil }
@@ -382,7 +451,7 @@ final class Recorder: @unchecked Sendable {
     }
 
     /// Removes the paused stretches from a song's span.
-    private static func subtract(_ pauses: [Range<Int64>], from span: Range<Int64>) -> [Range<Int64>] {
+    static func subtract(_ pauses: [Range<Int64>], from span: Range<Int64>) -> [Range<Int64>] {
         var result = [span]
         for pause in pauses.sorted(by: { $0.lowerBound < $1.lowerBound }) {
             var next: [Range<Int64>] = []

@@ -1,0 +1,162 @@
+import Foundation
+import Testing
+
+@testable import bootlegger
+
+private let rate = 48_000.0
+
+private func withTape(_ body: (ScratchTape, URL) throws -> Void) throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("bootlegger-tests-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try body(ScratchTape(directory: directory, channels: 2, sampleRate: rate), directory)
+}
+
+private func frames(_ seconds: Double) -> Int64 { Int64(seconds * rate) }
+
+private func append(_ seconds: Double, level: Float, to tape: ScratchTape) throws {
+    try tape.append([Float](repeating: level, count: Int(frames(seconds)) * 2)[...])
+}
+
+private func diskUsage(of directory: URL) throws -> Int {
+    try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        .reduce(0) { total, url in
+            var info = stat()
+            #expect(stat(url.path, &info) == 0)
+            return total + Int(info.st_blocks) * 512
+        }
+}
+
+@Suite struct SongSpanTests {
+    @Test func cutsLandOnTheGapsAroundASong() throws {
+        try withTape { tape, _ in
+            try append(2, level: 0.5, to: tape)
+            try append(0.2, level: 0, to: tape)
+            try append(5, level: 0.5, to: tape)
+            try append(0.2, level: 0, to: tape)
+            try append(2, level: 0.5, to: tape)
+
+            // Anchors are deliberately a little off the gaps.
+            let span = try #require(
+                Recorder.span(
+                    from: frames(2.25), to: frames(7.15), silence: SilenceFinder(), tape: tape))
+            let window = frames(0.011)
+            #expect(abs(span.lowerBound - frames(2.2)) <= window)
+            #expect(abs(span.upperBound - frames(7.2)) <= window)
+        }
+    }
+
+    @Test func audioFromBeforeTheTapeDoesNotCountTowardsCompleteness() throws {
+        try withTape { tape, _ in
+            try append(5, level: 0.5, to: tape)
+            // A 60 s track joined 55 s in: its start is 55 s before the tape's.
+            let span = try #require(
+                Recorder.span(
+                    from: -frames(55), to: frames(5), silence: SilenceFinder(), tape: tape))
+            #expect(span == 0..<frames(5))
+            #expect(
+                Recorder.completenessProblem(
+                    recorded: Double(span.count) / rate, expected: 60, sawSeek: false, tolerance: 3)
+                    != nil)
+        }
+    }
+
+    @Test func tracksJoinedPartWayThroughAreNotStarted() {
+        #expect(Recorder.heardFromStart(position: 0))
+        #expect(Recorder.heardFromStart(position: 1.2))
+        #expect(!Recorder.heardFromStart(position: 61))
+    }
+
+    @Test func pausesAreSplicedOut() {
+        #expect(Recorder.subtract([20..<30, 50..<60], from: 0..<100) == [0..<20, 30..<50, 60..<100])
+        #expect(Recorder.subtract([90..<120], from: 0..<100) == [0..<90])
+        #expect(Recorder.subtract([], from: 0..<100) == [0..<100])
+    }
+
+    @Test func completenessAllowsOnlyTheTolerance() {
+        func problem(_ recorded: Double, seek: Bool = false) -> String? {
+            Recorder.completenessProblem(
+                recorded: recorded, expected: 200, sawSeek: seek, tolerance: 3)
+        }
+        #expect(problem(198) == nil)
+        #expect(problem(190) != nil)
+        #expect(problem(210) != nil)
+        #expect(problem(200, seek: true) != nil)
+    }
+}
+
+@Suite struct ScratchTapeTests {
+    @Test func compactionKeepsFrameNumbers() throws {
+        try withTape { tape, directory in
+            try append(5, level: 0.25, to: tape)
+            try append(1, level: 0.75, to: tape)
+            let before = try diskUsage(of: directory)
+            try tape.compact(discardingBefore: frames(5))
+
+            #expect(tape.baseFrame == frames(5))
+            #expect(tape.framesWritten == frames(6))
+            let first = try tape.read(frames: frames(5)..<frames(5) + 1)
+            #expect(first == [0.75, 0.75])
+            let after = try diskUsage(of: directory)
+            #expect(after < before / 3)
+        }
+    }
+
+    @Test func punchingAPauseFreesDiskAndLeavesTheSongIntact() throws {
+        try withTape { tape, directory in
+            // Compact first so that the base frame is not zero.
+            try append(1.3, level: 0.1, to: tape)
+            try tape.compact(discardingBefore: frames(1.3))
+            let start = tape.framesWritten
+            try append(1, level: 0.25, to: tape)
+            try append(20, level: 0, to: tape)
+            try append(1, level: 0.75, to: tape)
+            let pause = (start + frames(1))..<(start + frames(21))
+            let before = try diskUsage(of: directory)
+
+            try tape.punchHole(in: pause)
+            try tape.punchHole(in: pause)  // Repeated on every tick, so must be harmless.
+
+            let after = try diskUsage(of: directory)
+            #expect(after < before / 4)
+            // Appending carries on where it left off.
+            try append(1, level: 0.5, to: tape)
+
+            let head = try tape.read(frames: start..<pause.lowerBound)
+            let tail = try tape.read(frames: pause.upperBound..<start + frames(22))
+            let appended = try tape.read(frames: start + frames(22)..<tape.framesWritten)
+            #expect(head.allSatisfy { $0 == 0.25 })
+            #expect(tail.allSatisfy { $0 == 0.75 })
+            #expect(appended.allSatisfy { $0 == 0.5 })
+        }
+    }
+}
+
+@Suite struct RingBufferTests {
+    @Test func acceptedFramesMatchTheTapeAfterADrop() throws {
+        try withTape { tape, _ in
+            let ring = RingBuffer(capacityFrames: 100, channels: 2)
+            var scratch = [Float](repeating: 0, count: 64)
+            var clock: Int64 = 0
+            func write(_ level: Float) -> Bool {
+                let accepted = ring.write([Float](repeating: level, count: 120), count: 120)
+                if accepted { clock += 60 }
+                return accepted
+            }
+            func drain() {
+                while ring.read(into: &scratch, body: { try! tape.append($0) }) > 0 {}
+            }
+
+            #expect(write(0.1))
+            #expect(!write(0.2))
+            drain()
+            #expect(write(0.3))
+            drain()
+
+            #expect(ring.droppedSamples == 120)
+            #expect(clock == tape.framesWritten)
+            let afterDrop = try tape.read(frames: 60..<61)
+            #expect(afterDrop == [0.3, 0.3])
+        }
+    }
+}

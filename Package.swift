@@ -16,6 +16,11 @@ let package = Package(
                     "-Xlinker", "Resources/Info.plist",
                 ])
             ]
-        )
+        ),
+        .testTarget(
+            name: "bootleggerTests",
+            dependencies: ["bootlegger"],
+            path: "Tests/bootleggerTests"
+        ),
     ]
 )

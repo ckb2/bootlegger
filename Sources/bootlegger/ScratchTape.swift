@@ -138,6 +138,33 @@ final class ScratchTape: @unchecked Sendable {
         }
     }
 
+    /// Gives the disk space behind `range` back without renumbering any frames.
+    /// The range reads as silence afterwards. Used for paused stretches, which sit
+    /// in the middle of a song that is still needed and so cannot be compacted.
+    func punchHole(in range: Range<Int64>) throws {
+        try state.withLock { current in
+            let lower = max(range.lowerBound, current.baseFrame) - current.baseFrame
+            let upper = min(range.upperBound, current.framesWritten) - current.baseFrame
+            guard upper > lower else { return }
+
+            var info = stat()
+            guard fstat(current.descriptor, &info) == 0 else {
+                throw BootleggerError.encoder("scratch stat failed")
+            }
+            // Holes must cover whole filesystem blocks, so round inwards.
+            let block = Int64(info.st_blksize)
+            let start = (lower * Int64(bytesPerFrame) + block - 1) / block * block
+            let end = upper * Int64(bytesPerFrame) / block * block
+            guard end > start else { return }
+
+            var hole = fpunchhole_t(fp_flags: 0, reserved: 0, fp_offset: start, fp_length: end - start)
+            guard fcntl(current.descriptor, F_PUNCHHOLE, &hole) == 0 else {
+                throw BootleggerError.encoder(
+                    "could not release scratch space: \(String(cString: strerror(errno)))")
+            }
+        }
+    }
+
     private static func makeFile(in directory: URL) throws -> (Int32, URL) {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("tape-\(UUID().uuidString).pcm")
