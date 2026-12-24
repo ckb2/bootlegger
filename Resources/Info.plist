@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.ckb.bootlegger</string>
+	<key>CFBundleName</key>
+	<string>bootlegger</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>bootlegger records the audio output of Music.app so it can save each song to a file.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>bootlegger asks Music.app which song is playing and how far into it playback is, so it can tag and trim recordings accurately.</string>
+</dict>
+</plist>

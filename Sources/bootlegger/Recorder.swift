@@ -1,0 +1,447 @@
+import AVFoundation
+import Foundation
+import Synchronization
+
+/// Drives the whole pipeline: tap → ring buffer → scratch tape → tagged file.
+///
+/// Audio flows continuously onto the tape; songs are carved out of it after the
+/// fact, once Music.app has told us where the boundaries were. Decoupling the
+/// two is what allows a cut to be placed slightly *before* the moment we learned
+/// about it.
+final class Recorder: @unchecked Sendable {
+    struct Options {
+        var outputDirectory: URL
+        var scratchDirectory: URL
+        var bitRate: Int = 256_000
+        /// How far a recording may differ from Music's reported duration before
+        /// it is treated as a skipped or seeked track and discarded.
+        var toleranceSeconds: Double = 3.0
+        var groupIntoFolders: Bool = true
+        var keepIncomplete: Bool = false
+        var trimSilence: Bool = true
+        var verbose: Bool = false
+    }
+
+    /// A song being recorded right now.
+    private struct PendingSong: Sendable {
+        var metadata: TrackMetadata
+        /// Raw, position-derived frame where the track began. Refined at finalize.
+        var startAnchor: Int64
+        /// Stretches where playback was paused, spliced out of the result.
+        var pauses: [Range<Int64>] = []
+        var pauseStart: Int64?
+        var sawSeek = false
+    }
+
+    private let options: Options
+    private let tap: ProcessTap
+    private let ring: RingBuffer
+    private let tape: ScratchTape
+    private let music: MusicClient
+    private let library: Library
+    private let silence = SilenceFinder()
+
+    /// Frames the IOProc has captured. The recorder's master clock.
+    private let capturedFrames = AtomicCounter()
+    private let shouldDrain = AtomicFlag(true)
+
+    private var monitor: MusicEventMonitor?
+    private var pending: PendingSong?
+    private var writerThread: Thread?
+    private var watchdog: DispatchSourceTimer?
+    private var lastSeenFrame: Int64 = 0
+    private var stallReported = false
+
+    /// Encoding and compaction are serialised here so a compaction never runs
+    /// while a song is still being read off the tape.
+    private let workQueue = DispatchQueue(label: "io.ckb.bootlegger.encode", qos: .utility)
+    private let pendingWork = DispatchGroup()
+
+    private let savedCount = AtomicCounter()
+    private let discardedCount = AtomicCounter()
+
+    init(options: Options) throws {
+        self.options = options
+        self.music = try MusicClient()
+        self.library = Library(
+            root: options.outputDirectory, groupIntoFolders: options.groupIntoFolders)
+        self.tap = ProcessTap(configuration: .init(bundleIdentifier: MusicClient.bundleIdentifier))
+
+        try tap.prepare()
+        let format = tap.format!
+        self.ring = RingBuffer(
+            capacityFrames: Int(format.sampleRate * 8), channels: Int(format.channelCount))
+        self.tape = try ScratchTape(
+            directory: options.scratchDirectory,
+            channels: Int(format.channelCount),
+            sampleRate: format.sampleRate)
+    }
+
+    var sampleRate: Double { tape.sampleRate }
+
+    // MARK: - Running
+
+    func start() throws {
+        startWriterThread()
+
+        try tap.start { [ring, capturedFrames] bufferList, frames, _ in
+            // Realtime thread: copy into the ring and leave. No allocation, no I/O.
+            let buffers = UnsafeMutableAudioBufferListPointer(
+                UnsafeMutablePointer(mutating: bufferList))
+            guard let first = buffers.first, let data = first.mData else { return }
+            ring.write(
+                data.assumingMemoryBound(to: Float.self),
+                count: Int(frames) * Int(first.mNumberChannels))
+            capturedFrames.add(Int64(frames))
+        }
+
+        let monitor = MusicEventMonitor(
+            music: music,
+            currentFrame: { [capturedFrames] in capturedFrames.current },
+            handler: { [weak self] event in self?.handle(event) })
+        monitor.start()
+        self.monitor = monitor
+
+        startWatchdog()
+
+        // Music may already be mid-song when we attach; pick it up rather than
+        // waiting for the next track change.
+        adoptCurrentTrack()
+    }
+
+    /// Warns if audio stops arriving while Music says it is playing.
+    ///
+    /// The aggregate device is built around whichever output device was default
+    /// at launch. If that device goes away — headphones plugged in, an interface
+    /// unplugged — the tap can go quiet, and silently recording nothing is a far
+    /// worse outcome than saying so.
+    private func startWatchdog() {
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 3, repeating: 3)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let frame = self.capturedFrames.current
+            defer { self.lastSeenFrame = frame }
+
+            guard frame == self.lastSeenFrame, self.music.playerState() == .playing else {
+                if self.stallReported, frame != self.lastSeenFrame {
+                    Log.info("audio is flowing again")
+                    self.stallReported = false
+                }
+                return
+            }
+            guard !self.stallReported else { return }
+            self.stallReported = true
+            Log.warn(
+                "Music is playing but no audio is reaching the tap — the output "
+                    + "device probably changed. Restart bootlegger to pick it up.")
+        }
+        timer.resume()
+        watchdog = timer
+    }
+
+    /// Finishes the song in progress, flushes the encode queue and tears down.
+    func stop() {
+        watchdog?.cancel()
+        watchdog = nil
+        monitor?.stop()
+        monitor = nil
+
+        let endFrame = capturedFrames.current
+        if pending != nil { finishPending(endingAt: endFrame, reason: "stopped") }
+
+        // Let the writer thread drain what the IOProc already handed over.
+        drainRemaining(upTo: endFrame)
+        shouldDrain.set(false)
+
+        pendingWork.wait()
+        try? tap.stop()
+
+        let dropped = ring.droppedSamples
+        if dropped > 0 {
+            Log.warn("dropped \(dropped) samples — the disk could not keep up")
+        }
+        let saved = savedCount.current
+        let discarded = discardedCount.current
+        Log.info("saved \(saved) song(s), discarded \(discarded)")
+    }
+
+    // MARK: - Event handling
+
+    private func handle(_ event: PlayerEvent) {
+        if options.verbose {
+            Log.debug(
+                "event \(event.state.rawValue) “\(event.metadata.title)” "
+                    + "at \(String(format: "%.2f", event.position))s "
+                    + "(frame \(event.frame))")
+        }
+        switch event.state {
+        case .playing:
+            handlePlaying(event)
+        case .paused:
+            handlePaused(event)
+        case .stopped:
+            if pending != nil { finishPending(endingAt: event.frame, reason: "playback stopped") }
+        }
+    }
+
+    private func handlePlaying(_ event: PlayerEvent) {
+        let anchor = event.trackStartFrame(sampleRate: sampleRate)
+
+        guard var song = pending else {
+            begin(event.metadata, at: anchor)
+            return
+        }
+
+        if song.metadata.identity == event.metadata.identity {
+            if let pauseStart = song.pauseStart {
+                // Resuming: the silent stretch while paused is spliced out.
+                song.pauses.append(pauseStart..<event.frame)
+                song.pauseStart = nil
+                pending = song
+                if options.verbose {
+                    Log.debug("resumed after \(Self.format(Double(event.frame - pauseStart) / sampleRate))")
+                }
+                return
+            }
+
+            // The same song, announced again. Where it now claims to have begun
+            // says which of three things happened.
+            let drift = anchor - song.startAnchor
+            let jitter = Int64(sampleRate * 2)
+            let fullPlay = Int64((song.metadata.duration - options.toleranceSeconds) * sampleRate)
+
+            if song.metadata.duration > 0, drift >= fullPlay {
+                // A whole track's worth of audio separates the two starts: the
+                // song ended and is playing again (repeat-one, or a scrub back
+                // from the very end). Close the finished take and open a new one.
+                finishPending(endingAt: anchor, reason: "track repeated")
+                begin(event.metadata, at: anchor)
+            } else if abs(drift) > jitter {
+                // The listener scrubbed part way through.
+                song.sawSeek = true
+                pending = song
+                if options.verbose { Log.debug("seek detected in “\(song.metadata.title)”") }
+            }
+            // Otherwise it is one of Music's redundant announcements: ignore it.
+            return
+        }
+
+        // A genuinely different song: close the old one at this boundary.
+        finishPending(endingAt: anchor, reason: "track changed")
+        begin(event.metadata, at: anchor)
+    }
+
+    private func handlePaused(_ event: PlayerEvent) {
+        guard var song = pending, song.pauseStart == nil else { return }
+        song.pauseStart = event.frame
+        pending = song
+        if options.verbose { Log.debug("paused") }
+    }
+
+    /// Picks up a song that was already playing when bootlegger attached.
+    ///
+    /// Only worth doing if playback has barely started; joining halfway through
+    /// would produce a partial recording that the completeness check throws away
+    /// anyway.
+    private func adoptCurrentTrack() {
+        // Only worth adopting a track that is actually playing. Attaching to a
+        // paused one records nothing but produces a phantom song that has to be
+        // thrown away when playback really starts.
+        guard music.playerState() == .playing else { return }
+        guard let position = try? music.playerPosition(),
+            let track = music.currentTrack(), !track.isEmpty
+        else { return }
+
+        let joinLimit = silence.searchRadiusSeconds
+        guard position <= joinLimit else {
+            Log.info(
+                "“\(track.title)” is already \(Self.format(position)) in — "
+                    + "waiting for the next track")
+            return
+        }
+        let anchor = capturedFrames.current - Int64(position * sampleRate)
+        begin(track, at: max(0, anchor))
+    }
+
+    private func begin(_ metadata: TrackMetadata, at anchor: Int64) {
+        var metadata = metadata
+        // The notification omits album artist, track/disc numbers and year.
+        // Fetching them costs ~150 ms, but the boundary is already pinned by
+        // then, so the delay costs nothing in accuracy.
+        if let details = music.currentTrack(), details.identity == metadata.identity {
+            metadata.albumArtist = details.albumArtist
+            metadata.year = details.year
+            metadata.trackNumber = details.trackNumber
+            metadata.trackCount = details.trackCount
+            metadata.discNumber = details.discNumber
+            metadata.discCount = details.discCount
+            metadata.persistentID = details.persistentID
+            if metadata.composer.isEmpty { metadata.composer = details.composer }
+            if metadata.genre.isEmpty { metadata.genre = details.genre }
+            // Apple Events report the exact length; the notification rounds to a
+            // whole second, which is too coarse for the completeness check.
+            if details.duration > 0 { metadata.duration = details.duration }
+        }
+        metadata.artwork = music.artwork()
+
+        pending = PendingSong(metadata: metadata, startAnchor: anchor)
+        Log.info("recording “\(metadata.title)” — \(metadata.artist)")
+    }
+
+    // MARK: - Finalising
+
+    private func finishPending(endingAt endAnchor: Int64, reason: String) {
+        guard var song = pending else { return }
+        pending = nil
+
+        // If we were paused when this happened, close the open pause.
+        if let pauseStart = song.pauseStart {
+            song.pauses.append(pauseStart..<endAnchor)
+            song.pauseStart = nil
+        }
+
+        let finished = song
+        let options = self.options
+        let tape = self.tape
+        let silence = self.silence
+        let library = self.library
+
+        pendingWork.enter()
+        workQueue.async { [weak self] in
+            defer { self?.pendingWork.leave() }
+            guard let self else { return }
+
+            // The refinement window reaches past the boundary, so wait for the
+            // tape to actually contain that audio before looking at it — but
+            // never past what the tap has captured, or shutting down would stall
+            // for the full timeout waiting on frames that will never arrive.
+            let radius = Int64(silence.searchRadiusSeconds * tape.sampleRate)
+            self.waitForTape(upTo: min(endAnchor + radius, self.capturedFrames.current))
+
+            let start = silence.refine(boundary: finished.startAnchor, in: tape).startOfNext
+            let end = silence.refine(boundary: endAnchor, in: tape).endOfPrevious
+            guard end > start else {
+                Log.warn("“\(finished.metadata.title)” had no audio — skipped")
+                self.countDiscard()
+                return
+            }
+
+            var audio = SongAudio(ranges: Self.subtract(finished.pauses, from: start..<end))
+            let recorded = Double(audio.rawFrameCount) / tape.sampleRate
+            let expected = finished.metadata.duration
+
+            if let problem = Self.completenessProblem(
+                recorded: recorded, expected: expected, sawSeek: finished.sawSeek,
+                tolerance: options.toleranceSeconds)
+            {
+                if options.keepIncomplete {
+                    Log.warn("“\(finished.metadata.title)”: \(problem) — keeping anyway")
+                } else {
+                    Log.warn("“\(finished.metadata.title)”: \(problem) — discarded")
+                    self.countDiscard()
+                    self.compact(before: endAnchor - radius)
+                    return
+                }
+            }
+
+            if options.trimSilence {
+                let trim = silence.edgeTrim(of: audio.ranges, tape: tape)
+                audio.leadTrim = trim.lead
+                audio.tailTrim = trim.tail
+            }
+
+            let destination = library.destination(for: finished.metadata)
+            do {
+                try SongEncoder(bitRate: options.bitRate)
+                    .write(audio, from: tape, metadata: finished.metadata, to: destination)
+                let length = Double(audio.frameCount) / tape.sampleRate
+                Log.saved(
+                    "\(destination.lastPathComponent)  [\(Self.format(length))]  (\(reason))")
+                self.countSave()
+            } catch {
+                Log.error("could not write “\(finished.metadata.title)”: \(error)")
+                self.countDiscard()
+            }
+
+            self.compact(before: endAnchor - radius)
+        }
+    }
+
+    /// Why a recording should not be kept, or `nil` if it looks complete.
+    private static func completenessProblem(
+        recorded: Double, expected: Double, sawSeek: Bool, tolerance: Double
+    ) -> String? {
+        guard expected > 0 else { return nil }
+        if sawSeek { return "playback was scrubbed" }
+        let difference = recorded - expected
+        guard abs(difference) > tolerance else { return nil }
+        return difference < 0
+            ? "only \(format(recorded)) of \(format(expected)) captured"
+            : "captured \(format(recorded)) but the track is \(format(expected))"
+    }
+
+    /// Removes the paused stretches from a song's span.
+    private static func subtract(_ pauses: [Range<Int64>], from span: Range<Int64>) -> [Range<Int64>] {
+        var result = [span]
+        for pause in pauses.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            var next: [Range<Int64>] = []
+            for range in result {
+                if pause.upperBound <= range.lowerBound || pause.lowerBound >= range.upperBound {
+                    next.append(range)
+                    continue
+                }
+                if pause.lowerBound > range.lowerBound {
+                    next.append(range.lowerBound..<pause.lowerBound)
+                }
+                if pause.upperBound < range.upperBound {
+                    next.append(pause.upperBound..<range.upperBound)
+                }
+            }
+            result = next
+        }
+        return result.filter { !$0.isEmpty }
+    }
+
+    // MARK: - Plumbing
+
+    private func startWriterThread() {
+        let thread = Thread { [ring, tape, shouldDrain] in
+            var scratch = [Float](repeating: 0, count: 1 << 16)
+            while shouldDrain.isSet {
+                let consumed = ring.read(into: &scratch) { slice in
+                    do { try tape.append(slice) } catch { Log.error("\(error)") }
+                }
+                if consumed == 0 { usleep(5000) }
+            }
+        }
+        thread.name = "io.ckb.bootlegger.tape-writer"
+        thread.qualityOfService = .userInitiated
+        thread.start()
+        writerThread = thread
+    }
+
+    private func drainRemaining(upTo frame: Int64) {
+        let deadline = Date().addingTimeInterval(5)
+        while tape.framesWritten < frame, Date() < deadline { usleep(5000) }
+    }
+
+    private func waitForTape(upTo frame: Int64) {
+        let deadline = Date().addingTimeInterval(2)
+        while tape.framesWritten < frame, Date() < deadline { usleep(5000) }
+    }
+
+    private func compact(before frame: Int64) {
+        do { try tape.compact(discardingBefore: max(0, frame)) } catch {
+            Log.error("scratch compaction failed: \(error)")
+        }
+    }
+
+    private func countSave() { savedCount.add(1) }
+    private func countDiscard() { discardedCount.add(1) }
+
+    static func format(_ seconds: Double) -> String {
+        let total = Int(seconds.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
