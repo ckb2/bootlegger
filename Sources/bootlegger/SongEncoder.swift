@@ -7,6 +7,9 @@ import Foundation
 /// and writes the iTunes metadata atoms, so there is no separate tagging export.
 struct SongEncoder {
     var bitRate: Int = 256_000
+    /// Write 24-bit Apple Lossless instead of AAC. Used for session clips, which
+    /// are the master copy every tagged file is later made from.
+    var lossless = false
 
     func write(
         _ audio: SongAudio,
@@ -21,14 +24,21 @@ struct SongEncoder {
         let writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
         writer.metadata = MetadataTagger.items(for: metadata)
 
-        let input = AVAssetWriterInput(
-            mediaType: .audio,
-            outputSettings: [
+        let settings: [String: Any] =
+            lossless
+            ? [
+                AVFormatIDKey: kAudioFormatAppleLossless,
+                AVSampleRateKey: tape.sampleRate,
+                AVNumberOfChannelsKey: tape.channels,
+                AVEncoderBitDepthHintKey: 24,
+            ]
+            : [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: tape.sampleRate,
                 AVNumberOfChannelsKey: tape.channels,
                 AVEncoderBitRateKey: bitRate,
-            ])
+            ]
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: settings)
         input.expectsMediaDataInRealTime = false
         guard writer.canAdd(input) else {
             throw BootleggerError.encoder("writer rejected the audio input")

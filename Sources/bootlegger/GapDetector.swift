@@ -128,13 +128,18 @@ struct GapDetector {
     /// The source stopped delivering audio altogether (paused, closed) for longer
     /// than a gap. Treats it as a gap at the current position.
     mutating func sourceStalled() -> [Event] {
-        guard state == .sounding else { return [] }
-        let end = quietStart ?? position
-        quietStart = nil
-        var events: [Event] = [.soundEnded(end)]
-        events.append(.clipClosed(Clip(start: clipStart, soundEnd: end, end: position, quietRuns: quietRuns)))
-        state = .idle
-        return events
+        switch state {
+        case .idle:
+            return []
+        case .sounding:
+            let end = quietStart ?? position
+            quietStart = nil
+            state = .idle
+            return [.soundEnded(end), .clipClosed(Clip(start: clipStart, soundEnd: end, end: position, quietRuns: quietRuns))]
+        case .trailing:
+            // Nothing more is coming to end the trailing silence: save the clip now.
+            return finish()
+        }
     }
 
     /// Closes whatever clip is open, at the current position.
