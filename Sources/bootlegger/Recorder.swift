@@ -59,7 +59,7 @@ final class Recorder: @unchecked Sendable {
     private var writerThread: Thread?
     private var watchdog: DispatchSourceTimer?
     private var lastSeenFrame: Int64 = 0
-    private var stallReported = false
+    private var stalls = StallDetector()
     private var skippedTrack: TrackMetadata.Identity?
     private var holePunchFailed = false
 
@@ -133,20 +133,20 @@ final class Recorder: @unchecked Sendable {
             guard let self else { return }
             self.reclaimScratch()
             let frame = self.capturedFrames.current
-            defer { self.lastSeenFrame = frame }
+            let isStalled = frame == self.lastSeenFrame && self.music.playerState() == .playing
+            let isFlowing = frame != self.lastSeenFrame
+            self.lastSeenFrame = frame
 
-            guard frame == self.lastSeenFrame, self.music.playerState() == .playing else {
-                if self.stallReported, frame != self.lastSeenFrame {
-                    Log.info("audio is flowing again")
-                    self.stallReported = false
-                }
-                return
+            switch self.stalls.update(isStalled: isStalled, isFlowing: isFlowing) {
+            case .stalled:
+                Log.warn(
+                    "Music is playing but no audio is reaching the tap — the output "
+                        + "device probably changed. Restart bootlegger to pick it up.")
+            case .recovered:
+                Log.info("audio is flowing again")
+            case nil:
+                break
             }
-            guard !self.stallReported else { return }
-            self.stallReported = true
-            Log.warn(
-                "Music is playing but no audio is reaching the tap — the output "
-                    + "device probably changed. Restart bootlegger to pick it up.")
         }
         timer.resume()
         watchdog = timer
@@ -211,6 +211,8 @@ final class Recorder: @unchecked Sendable {
         }
         switch event.state {
         case .playing:
+            // While a stream loads, Music announces a blank track before the real one.
+            guard !event.metadata.isEmpty else { return }
             handlePlaying(event)
         case .paused:
             handlePaused(event)

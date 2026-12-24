@@ -160,3 +160,20 @@ private func diskUsage(of directory: URL) throws -> Int {
         }
     }
 }
+
+@Suite struct StallDetectorTests {
+    @Test func bufferingBrieflyIsNotAStall() {
+        var detector = StallDetector()
+        #expect(detector.update(isStalled: true, isFlowing: false) == nil)
+        #expect(detector.update(isStalled: true, isFlowing: false) == nil)
+        #expect(detector.update(isStalled: false, isFlowing: true) == nil)
+        #expect(detector.update(isStalled: true, isFlowing: false) == nil)
+    }
+
+    @Test func aLastingStallIsReportedOnceAndThenRecovers() {
+        var detector = StallDetector()
+        let changes = (0..<5).map { _ in detector.update(isStalled: true, isFlowing: false) }
+        #expect(changes == [nil, nil, .stalled, nil, nil])
+        #expect(detector.update(isStalled: false, isFlowing: true) == .recovered)
+    }
+}
