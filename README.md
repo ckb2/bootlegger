@@ -80,6 +80,7 @@ bootlegger [options]
       --flat             Write into one folder instead of Artist/Album/
       --keep-incomplete  Save skipped or scrubbed tracks instead of discarding
       --no-trim          Do not trim silence from the head and tail
+      --no-lookup        Do not look up missing track numbers and years online
   -v, --verbose          Log pauses, seeks and boundary decisions
   -h, --help             Show this message
 ```
@@ -92,6 +93,14 @@ Title, artist, album, album artist, genre, composer, year, track number/total,
 disc number/total, and cover art — read from your library, not guessed from the
 audio. Album artist falls back to the track artist when your library leaves it
 blank.
+
+Music often reports no track number or year for songs streamed without being
+added to your library. bootlegger then looks the song up in Apple's public iTunes
+Search API, sending its artist, title and album name, and uses the answer only if
+title, artist, album and length all match. `--no-lookup` turns this off.
+
+Files are named `01 Title.m4a`, or `2-01 Title.m4a` on multi-disc albums, so they
+sort in album order.
 
 ## Known limitations
 

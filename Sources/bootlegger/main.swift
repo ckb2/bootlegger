@@ -23,6 +23,7 @@ do {
             groupIntoFolders: options.groupIntoFolders,
             keepIncomplete: options.keepIncomplete,
             trimSilence: options.trimSilence,
+            lookUpMissingTags: options.lookUpMissingTags,
             verbose: options.verbose))
 
     try recorder.start()

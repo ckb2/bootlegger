@@ -19,6 +19,8 @@ final class Recorder: @unchecked Sendable {
         var groupIntoFolders: Bool = true
         var keepIncomplete: Bool = false
         var trimSilence: Bool = true
+        /// Ask Apple's catalog for track numbers and years Music does not have.
+        var lookUpMissingTags: Bool = true
         var verbose: Bool = false
     }
 
@@ -403,10 +405,11 @@ final class Recorder: @unchecked Sendable {
                 audio.tailTrim = trim.tail
             }
 
-            let destination = library.destination(for: finished.metadata)
+            let metadata = Self.fillGaps(in: finished.metadata, lookUp: options.lookUpMissingTags)
+            let destination = library.destination(for: metadata)
             do {
                 try SongEncoder(bitRate: options.bitRate)
-                    .write(audio, from: tape, metadata: finished.metadata, to: destination)
+                    .write(audio, from: tape, metadata: metadata, to: destination)
                 let length = Double(audio.frameCount) / tape.sampleRate
                 Log.saved(
                     "\(destination.lastPathComponent)  [\(Self.format(length))]  (\(reason))")
@@ -418,6 +421,19 @@ final class Recorder: @unchecked Sendable {
 
             self.compact(before: endAnchor - radius)
         }
+    }
+
+    /// Completes the tags from the catalog where Music left them out. The song is
+    /// saved either way; a failed lookup only costs it the missing tags.
+    private static func fillGaps(in track: TrackMetadata, lookUp: Bool) -> TrackMetadata {
+        var result = track
+        if lookUp, CatalogLookup.isNeeded(for: track) {
+            result = CatalogLookup().complete(track) ?? track
+        }
+        if result.trackNumber == 0 {
+            Log.warn("no track number found for “\(track.title)” — saving without one")
+        }
+        return result
     }
 
     /// Whether a track first heard of at `position` was captured from its beginning.

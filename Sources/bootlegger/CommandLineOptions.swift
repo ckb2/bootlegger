@@ -10,6 +10,7 @@ struct CommandLineOptions {
     var groupIntoFolders = true
     var keepIncomplete = false
     var trimSilence = true
+    var lookUpMissingTags = true
     var verbose = false
 
     static let usage = """
@@ -28,6 +29,7 @@ struct CommandLineOptions {
               --keep-incomplete  Save skipped or scrubbed tracks instead of
                                  discarding them
               --no-trim          Do not trim silence from the head and tail
+              --no-lookup        Do not look up missing track numbers and years online
           -v, --verbose          Log pauses, seeks and boundary decisions
           -h, --help             Show this message
 
@@ -69,6 +71,8 @@ struct CommandLineOptions {
                 options.keepIncomplete = true
             case "--no-trim":
                 options.trimSilence = false
+            case "--no-lookup":
+                options.lookUpMissingTags = false
             case "-v", "--verbose":
                 options.verbose = true
             case "-h", "--help":

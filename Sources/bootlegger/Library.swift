@@ -3,7 +3,7 @@ import Foundation
 /// Decides where a finished song lands on disk.
 struct Library {
     var root: URL
-    /// `Album Artist/Album/01 Title.m4a`, or a flat folder when false.
+    /// `Album Artist/Album/01 Title.m4a` (`2-01 Title.m4a` on multi-disc albums), or a flat folder when false.
     var groupIntoFolders: Bool = true
 
     func destination(for track: TrackMetadata) -> URL {
@@ -18,6 +18,8 @@ struct Library {
         var name = Self.sanitize(track.title, fallback: "Untitled")
         if track.trackNumber > 0 {
             name = String(format: "%02d %@", track.trackNumber, name)
+            // Numbering restarts on each disc, so the disc has to sort first.
+            if track.discCount > 1, track.discNumber > 0 { name = "\(track.discNumber)-\(name)" }
         }
         return Self.uniqueURL(directory.appendingPathComponent(name + ".m4a"))
     }
