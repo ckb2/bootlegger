@@ -80,7 +80,9 @@ private func diskUsage(of directory: URL) throws -> Int {
         }
         #expect(problem(198) == nil)
         #expect(problem(190) != nil)
-        #expect(problem(210) != nil)
+        // Seen in practice: listed as 148 s, but the stream itself ran 152.3 s.
+        #expect(problem(204.3) == nil)
+        #expect(problem(230) != nil)
         #expect(problem(200, seek: true) != nil)
     }
 }

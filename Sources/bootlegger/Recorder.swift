@@ -47,6 +47,10 @@ final class Recorder: @unchecked Sendable {
     /// How far into a track its first event may arrive and still count as having
     /// been heard from the start. Allows for late notifications.
     static let lateStartLimitSeconds = 2.0
+    /// How far past its listed length a song may run and still be kept. Apple's
+    /// listed lengths are sometimes several seconds short of the real stream, and
+    /// a recording that runs long has not been cut off.
+    static let overrunAllowanceSeconds = 15.0
     /// Recent audio kept while no song is pending: more than enough to reach back
     /// to the start of a track whose notification arrives late.
     static let idleLookbackSeconds = 10.0
@@ -401,6 +405,12 @@ final class Recorder: @unchecked Sendable {
                 }
             }
 
+            if expected > 0, recorded - expected > options.toleranceSeconds {
+                Log.info(
+                    "“\(finished.metadata.title)” ran \(Self.format(recorded)), listed as "
+                        + "\(Self.format(expected)) — keeping it, but worth a listen")
+            }
+
             if options.trimSilence {
                 let trim = silence.edgeTrim(of: audio.ranges, tape: tape)
                 audio.leadTrim = trim.lead
@@ -465,7 +475,9 @@ final class Recorder: @unchecked Sendable {
         guard expected > 0 else { return nil }
         if sawSeek { return "playback was scrubbed" }
         let difference = recorded - expected
-        guard abs(difference) > tolerance else { return nil }
+        if difference >= -tolerance, difference <= max(tolerance, overrunAllowanceSeconds) {
+            return nil
+        }
         return difference < 0
             ? "only \(format(recorded)) of \(format(expected)) captured"
             : "captured \(format(recorded)) but the track is \(format(expected))"

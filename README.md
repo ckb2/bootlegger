@@ -43,9 +43,11 @@ as it goes, so a session lasting hours still uses only about one song's worth of
 disk, and none of it survives exit.
 
 **Discarding partials.** Music reports each track's true length. If a recording
-comes out more than a few seconds off that, the song was skipped, stopped or
+comes out more than a few seconds short of that, the song was skipped, stopped or
 scrubbed, and the file is thrown away rather than saved truncated. Pausing is
-fine — the paused stretch is spliced out and the song is saved whole.
+fine — the paused stretch is spliced out and the song is saved whole. Listed lengths
+are sometimes a little short of the real one, so a song that runs up to 15 seconds
+long is kept, with a note.
 
 ## Requirements
 
@@ -74,7 +76,7 @@ bootlegger [options]
 
   -o, --output <dir>     Where songs are written (default: ~/Music/Bootlegger)
   -b, --bitrate <kbps>   AAC bitrate (default: 256)
-  -t, --tolerance <sec>  How far a recording may differ from the track's
+  -t, --tolerance <sec>  How far a recording may fall short of the track's
                          reported length before it counts as incomplete
                          and is discarded (default: 3)
   -p, --playlist <name>  Write into one folder of this name, numbered in
