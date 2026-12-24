@@ -276,7 +276,9 @@ Clips are the master copy: tagged files are made from them, so joining or
 re-tagging never adds a second round of lossy compression. Each clip keeps the
 silence after it, up to 10 seconds, so a join can restore a quiet passage;
 longer silences are cut down so an idle browser cannot fill the disk. Expect
-roughly 8–11 MB per minute of stereo audio for clips (an estimate).
+about 12–13 MB per minute of music for clips (measured on stereo 48 kHz pop;
+quieter or simpler material compresses better, and silence costs almost
+nothing).
 
 Online catalog lookups are only used for Music.app; nothing about other sources
 is sent anywhere.

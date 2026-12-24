@@ -78,7 +78,7 @@ func recordClips(_ options: CommandLineOptions, source: AudioSource, albumURL: U
         let lengths = album.hasAllLengths ? "with lengths" : "not all with lengths"
         Log.info("album: \(album.artist) — \(album.album), \(album.tracks.count) track(s), \(lengths)")
     }
-    Log.info("a silence of \(TimeText.format(detector.gapSeconds)) or more starts a new clip; pausing counts too")
+    Log.info("a silence of \(String(format: "%g", detector.gapSeconds)) s or more starts a new clip; pausing counts too")
     Log.info("press Ctrl-C to stop")
 
     signal(SIGINT, SIG_IGN)
