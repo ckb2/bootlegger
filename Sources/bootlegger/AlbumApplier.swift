@@ -107,6 +107,10 @@ struct AlbumApplier {
             let length = TimeText.format(Double(extra.range.count) / rate)
             lines.append("  clip \(extra.clip) (\(length) at \(TimeText.format(Double(extra.range.lowerBound) / rate))) matches no track: kept in the session, not tagged")
         }
+        if let tail = plan.unlistedTail {
+            let length = TimeText.format(Double(tail.range.count) / rate)
+            lines.append("  clip \(tail.clip) (\(length)) looks like the start of a song not on the list: kept in the session, not tagged")
+        }
         if plan.quietCuts > 0 {
             lines.append("  \(plan.quietCuts) cut(s) were placed at a short silence inside a clip, where the lengths say a song ends.")
         }

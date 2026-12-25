@@ -12,7 +12,18 @@ import Foundation
 ///   `--split`. Two songs that ran together produce a suggestion, never a cut.
 /// - When the fit is poor or more than one fit works, nothing is tagged: the
 ///   result is a report with recorded vs. expected lengths and edits to try.
+///
+/// A listed length is compared with a range, not one number: from the track's
+/// sound alone up to its sound plus the silence recorded after it. Track files
+/// often end with seconds of silence that count towards the listed length but
+/// not towards the trimmed sound.
+///
+/// A short final clip — under `unlistedTailSeconds` — is taken to be the start
+/// of a song not on the list (recording was stopped during the next song) when
+/// the other clips already account for every track. It is kept, not tagged.
 enum TrackMatcher {
+    static let unlistedTailSeconds = 30.0
+
     /// One stored clip, as described by the session file.
     struct Clip: Equatable, Sendable {
         /// 1-based, as shown to the user and used in `--join` etc.
@@ -44,6 +55,8 @@ enum TrackMatcher {
         var tracks: [TrackPlan]
         /// Audio that matched no track. Kept in the session, not tagged.
         var extras: [Slice] = []
+        /// A short last clip taken as the start of a song not on the list.
+        var unlistedTail: Slice?
         /// Cuts made at a quiet passage inside a clip.
         var quietCuts = 0
         /// Clips joined to make one track.
@@ -147,6 +160,17 @@ enum TrackMatcher {
             return strictMatch(effective, album: album, settings: settings, edits: edits)
         }
 
+        // Stopped a few seconds into a song that is not listed? Try without it first.
+        let tail = clips.count > 1 && settings.seconds(clips[clips.count - 1].soundFrames) < unlistedTailSeconds
+            ? clips[clips.count - 1] : nil
+        if let tail {
+            var fitter = SplitFitter(clips: Array(clips.dropLast()), lengths: lengths, settings: settings)
+            if var plan = fitter.uniqueFit() {
+                plan.unlistedTail = Slice(clip: tail.number, range: 0..<tail.soundFrames)
+                return album.hasAllLengths ? .matched(plan) : .needsConfirmation(plan)
+            }
+        }
+
         var fitter = SplitFitter(clips: clips, lengths: lengths, settings: settings)
         if let plan = fitter.uniqueFit() {
             return album.hasAllLengths ? .matched(plan) : .needsConfirmation(plan)
@@ -158,8 +182,12 @@ enum TrackMatcher {
             reason: fitter.lastFailure ?? "the recording does not fit the album",
             rows: rows(
                 recorded: clips.map { ("\($0.number)", settings.seconds($0.soundFrames)) },
-                album: album, settings: settings))
-        report.suggestions = suggestEdits(clips: clips, lengths: lengths, settings: settings)
+                album: album, settings: settings,
+                ranges: clips.map { (settings.seconds($0.soundFrames), settings.seconds($0.storedFrames)) }))
+        let suggested = tail.map {
+            suggestEdits(clips: Array(clips.dropLast()), lengths: lengths, settings: settings) + [.skip($0.number)]
+        } ?? suggestEdits(clips: clips, lengths: lengths, settings: settings)
+        report.suggestions = suggested
             .map { edit in
                 if case let .split(clip, at) = edit, let refineSplit { return .split(clip, refineSplit(clip, at)) }
                 return edit
@@ -185,10 +213,14 @@ enum TrackMatcher {
         var slices: [Slice]
         /// Audible frames, silence between joined clips excluded.
         var minFrames: Int64
-        /// With the silence between joined clips kept.
-        var maxFrames: Int64
-        /// Slices with that silence kept.
+        /// Silence between joined clips.
+        var joinSilence: Int64 = 0
+        /// Silence recorded after the last sound.
+        var trailingSilence: Int64 = 0
+        /// Slices with the silence between joined clips kept.
         var slicesWithSilence: [Slice]
+
+        var maxFrames: Int64 { minFrames + joinSilence + trailingSilence }
     }
 
     static func applyEdits(_ edits: [Edit], to clips: [Clip], settings: Settings) throws -> [Effective] {
@@ -250,10 +282,12 @@ enum TrackMatcher {
                     withSilence.append(Slice(clip: member.number, range: 0..<(last ? member.soundFrames : member.storedFrames)))
                 }
                 let minFrames = members.reduce(0) { $0 + $1.soundFrames }
-                let maxFrames = minFrames + members.dropLast().reduce(0) { $0 + $1.storedFrames - $1.soundFrames }
+                let joinSilence = members.dropLast().reduce(0) { $0 + $1.storedFrames - $1.soundFrames }
+                let lastMember = members[members.count - 1]
                 result.append(Effective(
                     label: group.map(String.init).joined(separator: "+"), slices: slices,
-                    minFrames: minFrames, maxFrames: maxFrames, slicesWithSilence: withSilence))
+                    minFrames: minFrames, joinSilence: joinSilence,
+                    trailingSilence: lastMember.storedFrames - lastMember.soundFrames, slicesWithSilence: withSilence))
                 index += group.count
                 continue
             }
@@ -263,8 +297,10 @@ enum TrackMatcher {
                     let slice = Slice(clip: clip.number, range: points[part]..<points[part + 1])
                     let label = "\(clip.number)" + String(UnicodeScalar(UInt8(97 + min(part, 25))))
                     let frames = Int64(slice.range.count)
+                    let trailing = part == points.count - 2 ? clip.storedFrames - clip.soundFrames : 0
                     result.append(Effective(
-                        label: label, slices: [slice], minFrames: frames, maxFrames: frames, slicesWithSilence: [slice]))
+                        label: label, slices: [slice], minFrames: frames, trailingSilence: trailing,
+                        slicesWithSilence: [slice]))
                 }
                 index += 1
                 continue
@@ -272,7 +308,7 @@ enum TrackMatcher {
             let slice = Slice(clip: clip.number, range: 0..<clip.soundFrames)
             result.append(Effective(
                 label: "\(clip.number)", slices: [slice], minFrames: clip.soundFrames,
-                maxFrames: clip.soundFrames, slicesWithSilence: [slice]))
+                trailingSilence: clip.storedFrames - clip.soundFrames, slicesWithSilence: [slice]))
             index += 1
         }
         return result
@@ -299,9 +335,12 @@ enum TrackMatcher {
                     return .mismatch(Report(
                         reason: "after your edits, some lengths still do not match the album file", rows: rowList))
                 }
-                let tight = abs(length - settings.seconds(clip.minFrames))
-                let loose = abs(length - settings.seconds(clip.maxFrames))
-                if loose < tight { slices = clip.slicesWithSilence }
+                if keepJoinSilence(
+                    length: length, sound: settings.seconds(clip.minFrames),
+                    join: settings.seconds(clip.joinSilence), trailing: settings.seconds(clip.trailingSilence))
+                {
+                    slices = clip.slicesWithSilence
+                }
             }
             plans.append(TrackPlan(track: index, slices: slices, recordedFrames: clip.minFrames))
         }
@@ -339,7 +378,7 @@ enum TrackMatcher {
                 guard i < count, t < trackCount else { continue }
                 for k in 1...min(3, count - i) {
                     let low = seconds[i..<(i + k)].reduce(0, +)
-                    let high = low + silences[i..<(i + k - 1)].reduce(0, +)
+                    let high = low + silences[i..<(i + k)].reduce(0, +)
                     if let length = lengths[t] {
                         let miss = distance(length, low, high) / settings.allowed(length)
                         relax(i + k, t + 1, (miss <= 1 ? miss : 10 + miss) + Double(k - 1) * 0.2, .run(k))
@@ -348,7 +387,8 @@ enum TrackMatcher {
                     }
                 }
                 if t + 1 < trackCount, let first = lengths[t], let second = lengths[t + 1] {
-                    let miss = abs(seconds[i] - first - second) / (settings.allowed(first) + settings.allowed(second))
+                    let miss = distance(first + second, seconds[i], seconds[i] + silences[i])
+                        / (settings.allowed(first) + settings.allowed(second))
                     if miss <= 1 { relax(i + 1, t + 2, 2 + miss, .split) }
                 }
             }
@@ -401,6 +441,16 @@ enum TrackMatcher {
             }
             return row
         }
+    }
+
+    /// Whether a joined track keeps the silence between its clips (a quiet
+    /// passage) or has it spliced out (a pause). Kept when that matches the
+    /// listed length better, or when both match and the length has room for it.
+    static func keepJoinSilence(length: Double, sound: Double, join: Double, trailing: Double) -> Bool {
+        guard join > 0 else { return false }
+        let with = distance(length, sound + join, sound + join + trailing)
+        let without = distance(length, sound, sound + trailing)
+        return with < without || (with == without && length >= sound + join)
     }
 
     /// How far `value` lies outside `low...high`.
@@ -511,10 +561,16 @@ struct SplitFitter {
     }
 
     struct Run {
+        /// Sound only.
         var low: Double
-        var high: Double
+        /// Silence between the clips joined.
+        var join: Double
+        /// Silence recorded after the last sound.
+        var trailing: Double
         var start: Int64
         var end: Int64
+
+        var high: Double { low + join + trailing }
     }
 
     /// Lengths and timeline position of pieces `i...j` taken as one track.
@@ -532,8 +588,11 @@ struct SplitFitter {
         }
         let first = pieces[i]
         let final = pieces[j]
+        let trailing = final.endsClip
+            ? clips[final.clipIndex].storedFrames - clips[final.clipIndex].soundFrames
+            : pieces[j + 1].range.lowerBound - final.range.upperBound
         return Run(
-            low: settings.seconds(low), high: settings.seconds(low + silence),
+            low: settings.seconds(low), join: settings.seconds(silence), trailing: settings.seconds(trailing),
             start: clips[first.clipIndex].startFrame + first.range.lowerBound,
             end: clips[final.clipIndex].startFrame + final.range.upperBound)
     }
@@ -647,7 +706,8 @@ struct SplitFitter {
             let measured = run(pieceRange.lowerBound, pieceRange.upperBound)
             var keepSilence = false
             if let length = lengths[track] {
-                keepSilence = abs(length - measured.high) < abs(length - measured.low)
+                keepSilence = TrackMatcher.keepJoinSilence(
+                    length: length, sound: measured.low, join: measured.join, trailing: measured.trailing)
             }
             var slices: [TrackMatcher.Slice] = []
             var index = pieceRange.lowerBound

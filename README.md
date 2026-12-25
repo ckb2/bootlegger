@@ -223,9 +223,16 @@ When you press Ctrl-C, the clips are matched to the album file in order:
   fits the listed lengths. That joins a song split by a quiet passage or a pause,
   leaves out stray short clips, and cuts between two songs separated by a silence
   shorter than `--gap` — but never in the middle of a song, and never on elapsed
-  time alone. Lengths are compared with the leading and trailing silence removed,
-  and may differ by `--tolerance` seconds or 2 %, whichever is more, to allow for
-  slightly different versions.
+  time alone. A listed length is compared with a range: from the track's sound
+  alone up to its sound plus the silence recorded after it, since track files
+  often end in seconds of silence that count towards their listed length. It may
+  also differ by `--tolerance` seconds or 2 %, whichever is more, to allow for
+  slightly different versions. Tagged files hold the sound, trimmed of leading
+  and trailing silence.
+- **A short last clip** (under 30 seconds) is taken to be the start of a song not
+  on the list — you stopped during the next song — when the other clips already
+  account for every track. It is kept in the session, not tagged, and named in
+  the summary. If the album does list a short last track, it is matched as usual.
 - **Some tracks have no length**, but the clip count matches: you are shown the
   pairing, with each clip's recorded length, and asked to confirm. Without a
   terminal to ask in, nothing is tagged and the `apply` command to run is printed.

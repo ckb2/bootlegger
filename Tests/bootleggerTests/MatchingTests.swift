@@ -264,6 +264,64 @@ private func f(_ seconds: Double) -> Int64 { Int64(seconds * rate) }
         #expect(throws: BootleggerError.self) { try TrackMatcher.Edit.parseSplit("5@3") }
     }
 
+    /// Clips from live test 3: three Bandcamp tracks that each end in 6–8 s of
+    /// silence counted in their listed length, then 6 s of the next song.
+    private var liveTest3: [TrackMatcher.Clip] {
+        let measured: [(sound: Double, stored: Double)] = [(155.3, 161.42), (194.67, 201.66), (183.44, 191.5), (6.08, 11.24)]
+        var start: Int64 = 0
+        return measured.enumerated().map { index, clip in
+            defer { start += f(clip.stored) }
+            return TrackMatcher.Clip(
+                number: index + 1, startFrame: start, soundFrames: f(clip.sound), storedFrames: f(clip.stored))
+        }
+    }
+
+    @Test func silenceAtTheEndOfATrackCountsTowardsItsListedLength() throws {
+        let realistic = TrackMatcher.Settings(sampleRate: rate)  // 3 s or 2 %
+        guard case let .matched(plan) = try TrackMatcher.match(
+            clips: liveTest3, album: album([160, 200, 190]), settings: realistic)
+        else {
+            Issue.record("expected a match")
+            return
+        }
+        #expect(plan.tracks.map { $0.slices.map(\.clip) } == [[1], [2], [3]])
+        #expect(plan.unlistedTail?.clip == 4)
+        #expect(plan.extras.isEmpty)
+        // Tagged files hold the sound, not the silence.
+        #expect(plan.tracks[0].slices[0].range == 0..<f(155.3))
+    }
+
+    @Test func aShortLastClipIsSkippedNotJoinedInSuggestions() throws {
+        // Same recording, but the album lists a fourth track that was never played.
+        let realistic = TrackMatcher.Settings(sampleRate: rate)
+        guard case let .mismatch(report) = try TrackMatcher.match(
+            clips: liveTest3, album: album([160, 200, 190, 240]), settings: realistic)
+        else {
+            Issue.record("expected a mismatch")
+            return
+        }
+        #expect(!report.suggestions.contains(.join([3, 4])))
+        #expect(report.suggestions.contains(.skip(4)))
+    }
+
+    @Test func aShortLastTrackThatIsListedStillMatches() throws {
+        // The last clip is short, but the album has a short last track for it.
+        guard case let .matched(plan) = try match(clips([200, 180, 20]), [200, 180, 20]) else {
+            Issue.record("expected a match")
+            return
+        }
+        #expect(plan.unlistedTail == nil)
+        #expect(plan.tracks.count == 3)
+    }
+
+    @Test func soundLongerThanTheListedLengthStillFails() throws {
+        // Trailing silence widens the range upwards only.
+        guard case .mismatch = try match(clips([210]), [200]) else {
+            Issue.record("expected a mismatch")
+            return
+        }
+    }
+
     @Test func reportNamesTheCommand() throws {
         guard case let .mismatch(report) = try match(clips([200, 420]), [200, 240, 180]) else {
             Issue.record("expected a mismatch")
