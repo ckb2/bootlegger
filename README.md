@@ -119,10 +119,10 @@ sort in album order.
 
 ## Known limitations
 
-- **Changing output device mid-session.** The capture device is assembled around
-  whichever output was default at launch. Plug in headphones and the tap may go
-  quiet; bootlegger notices and warns, but you have to restart it to pick up the
-  new device.
+- **Changing output device mid-song.** Recording carries on when you plug in
+  headphones or switch speakers, but Music itself may hiccup at the switch, and
+  bootlegger may have to reconnect. The song playing at that moment is saved with a
+  warning that it may contain a skip.
 - **Gapless albums.** With no silence between tracks there is nothing to snap
   to, so cuts rest on the position anchor alone — accurate to a few
   milliseconds, but not sample-exact.

@@ -179,3 +179,36 @@ private func diskUsage(of directory: URL) throws -> Int {
         #expect(detector.update(isStalled: false, isFlowing: true) == .recovered)
     }
 }
+
+@Suite struct ResamplerTests {
+    /// Feeds a sine through in slices the size Core Audio delivers.
+    @Test(arguments: [(44_100.0, 48_000.0), (48_000.0, 44_100.0), (24_000.0, 48_000.0)])
+    func keepsLengthPitchAndContinuity(source: Double, target: Double) throws {
+        let resampler = try Resampler(from: source, to: target, channels: 2)
+        let frequency = 997.0
+        var output: [Float] = []
+        var position = 0
+        for _ in 0..<400 {
+            let slice = (0..<512).flatMap { index -> [Float] in
+                let value = Float(0.5 * sin(2 * .pi * frequency * Double(position + index) / source))
+                return [value, -value]
+            }
+            position += 512
+            let result = resampler.convert(slice, frames: 512)
+            for frame in 0..<result.frames {
+                #expect(result.samples[frame * 2] == -result.samples[frame * 2 + 1])
+                output.append(result.samples[frame * 2])
+            }
+        }
+        let seconds = Double(position) / source
+        #expect(abs(Double(output.count) / target - seconds) < 0.01)
+
+        // A pure tone satisfies x[n+1] = 2cos(w)x[n] - x[n-1]; a bad join does not.
+        let k = Float(2 * cos(2 * .pi * frequency / target))
+        let settled = output[2000..<(output.count - 10)]
+        let worst = settled.indices.dropFirst().dropLast()
+            .map { abs(output[$0 + 1] - k * output[$0] + output[$0 - 1]) }.max() ?? 1
+        #expect(worst < 0.001)
+        #expect(abs((settled.max() ?? 0) - 0.5) < 0.01)
+    }
+}
