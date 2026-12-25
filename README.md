@@ -117,6 +117,31 @@ title, artist, album and length all match. `--no-lookup` turns this off.
 Files are named `01 Title.m4a`, or `2-01 Title.m4a` on multi-disc albums, so they
 sort in album order.
 
+## Uploading to Yoto
+
+`scripts/yoto_upload.py` turns the recordings into Yoto Make Your Own playlists: one
+per album, and one for each folder made with `--playlist`. It needs only Python 3.9.
+
+Create an app at <https://dashboard.yoto.dev> as a **Public Client**, with
+`http://127.0.0.1:8787/callback` as an allowed callback URL and the scopes
+`user:content:manage`, `user:content:view` and `offline_access`. Then:
+
+```sh
+scripts/yoto_upload.py --dry-run             # show the playlists, send nothing
+scripts/yoto_upload.py                       # upload everything
+scripts/yoto_upload.py "Road Trip" Fallen    # only these
+scripts/yoto_upload.py --skip "Road Trip"    # everything else
+```
+
+The first run asks for the client ID and opens a browser to sign in. Both are
+remembered in `~/.config/bootlegger/`, readable only by you.
+
+Run it again after recording more: songs already on Yoto are not sent twice, and a
+playlist whose songs changed is updated in place, keeping a title, cover or icons
+you changed in the Yoto app. Albums over Yoto's limits for one card (100 tracks,
+5 hours, 500 MB) are split into parts. Linking a playlist to a physical card is
+still done in the Yoto app.
+
 ## Known limitations
 
 - **Changing output device mid-song.** Recording carries on when you plug in

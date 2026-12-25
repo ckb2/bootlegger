@@ -20,6 +20,7 @@ build:
 
 test:
 	swift test $(TEST_FLAGS)
+	python3 -B Tests/yoto_upload_test.py
 
 release:
 	swift build -c release
