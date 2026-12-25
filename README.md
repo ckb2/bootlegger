@@ -51,7 +51,7 @@ long is kept, with a note.
 
 ## Requirements
 
-macOS 14.2 or later (process taps). Built and tested on macOS 26.
+macOS 15 or later. Built and tested on macOS 26.
 
 ## Install
 
@@ -131,3 +131,7 @@ sort in album order.
   loss. `--bitrate 320` if it bothers you.
 - **Recordings are for your own use.** Whether you may keep a copy of a given
   track is between you, your library and its licence.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
