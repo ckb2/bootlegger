@@ -34,6 +34,8 @@ final class Recorder: @unchecked Sendable {
         var pauses: [Range<Int64>] = []
         var pauseStart: Int64?
         var sawSeek = false
+        /// The output device changed while this was playing.
+        var outputChanged = false
     }
 
     private let options: Options
@@ -67,6 +69,8 @@ final class Recorder: @unchecked Sendable {
     private var watchdog: DispatchSourceTimer?
     private var lastSeenFrame: Int64 = 0
     private var stalls = StallDetector()
+    private var outputChanges = 0
+    private var needsReconnect = false
     private var skippedTrack: TrackMetadata.Identity?
     private var holePunchFailed = false
 
@@ -103,16 +107,12 @@ final class Recorder: @unchecked Sendable {
     func start() throws {
         startWriterThread()
 
-        try tap.start { [ring, capturedFrames] bufferList, frames, _ in
+        let channels = Int(tap.format.channelCount)
+        try tap.start { [ring, capturedFrames] samples, frames in
             // Realtime thread: copy into the ring and leave. No allocation, no I/O.
-            let buffers = UnsafeMutableAudioBufferListPointer(
-                UnsafeMutablePointer(mutating: bufferList))
-            guard let first = buffers.first, let data = first.mData else { return }
-            let accepted = ring.write(
-                data.assumingMemoryBound(to: Float.self),
-                count: Int(frames) * Int(first.mNumberChannels))
-            if accepted { capturedFrames.add(Int64(frames)) }
+            if ring.write(samples, count: frames * channels) { capturedFrames.add(Int64(frames)) }
         }
+        tap.onOutputChange = { [weak self] in self?.outputChanged() }
 
         let monitor = MusicEventMonitor(
             music: music,
@@ -128,18 +128,55 @@ final class Recorder: @unchecked Sendable {
         adoptCurrentTrack()
     }
 
-    /// Warns if audio stops arriving while Music says it is playing.
+    /// Reacts to headphones being plugged in, a speaker disconnecting and so on.
     ///
-    /// The aggregate device is built around whichever output device was default
-    /// at launch. If that device goes away — headphones plugged in, an interface
-    /// unplugged — the tap can go quiet, and silently recording nothing is a far
-    /// worse outcome than saying so.
+    /// Capture is not tied to any device and normally rides straight through. It is
+    /// rebuilt only if it did not, because rebuilding loses a moment of audio.
+    private func outputChanged() {
+        outputChanges += 1
+        let change = outputChanges
+        if pending != nil, pending?.outputChanged == false {
+            pending?.outputChanged = true
+            Log.info("output device changed — still recording")
+        }
+        if tap.formatIsStale { reconnect() }
+
+        // Look again once the new device has settled. Several notifications arrive
+        // per change, so only the last one follows through.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, self.outputChanges == change else { return }
+            let before = self.capturedFrames.current
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.outputChanges == change else { return }
+                if self.tap.formatIsStale || self.capturedFrames.current == before {
+                    self.reconnect()
+                }
+            }
+        }
+    }
+
+    private func reconnect() {
+        guard monitor != nil else { return }  // Stopping.
+        do {
+            try tap.reconnect()
+            needsReconnect = false
+            Log.debug("reconnected to Music's audio")
+        } catch {
+            // Expected for a moment while no output exists; the watchdog retries.
+            if !needsReconnect { Log.warn("lost Music's audio, retrying: \(error)") }
+            needsReconnect = true
+        }
+    }
+
+    /// Reconnects if audio stops arriving while Music says it is playing. Silently
+    /// recording nothing would be far worse than saying so.
     private func startWatchdog() {
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 3, repeating: 3)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.reclaimScratch()
+            if self.needsReconnect { self.reconnect() }
             let frame = self.capturedFrames.current
             let isStalled = frame == self.lastSeenFrame && self.music.playerState() == .playing
             let isFlowing = frame != self.lastSeenFrame
@@ -148,8 +185,9 @@ final class Recorder: @unchecked Sendable {
             switch self.stalls.update(isStalled: isStalled, isFlowing: isFlowing) {
             case .stalled:
                 Log.warn(
-                    "Music is playing but no audio is reaching the tap — the output "
-                        + "device probably changed. Restart bootlegger to pick it up.")
+                    "Music is playing but no audio is reaching bootlegger — reconnecting. "
+                        + "If it does not recover, restart bootlegger.")
+                self.reconnect()
             case .recovered:
                 Log.info("audio is flowing again")
             case nil:
@@ -186,6 +224,8 @@ final class Recorder: @unchecked Sendable {
     func stop() {
         watchdog?.cancel()
         watchdog = nil
+        tap.onOutputChange = nil
+        outputChanges += 1
         monitor?.stop()
         monitor = nil
 
@@ -426,6 +466,11 @@ final class Recorder: @unchecked Sendable {
                 let length = Double(audio.frameCount) / tape.sampleRate
                 Log.saved(
                     "\(destination.lastPathComponent)  [\(Self.format(length))]  (\(reason))")
+                if finished.outputChanged {
+                    Log.warn(
+                        "the output device changed during “\(metadata.title)” — "
+                            + "it may have a skip, so give it a listen")
+                }
                 self.countSave()
             } catch {
                 Log.error("could not write “\(finished.metadata.title)”: \(error)")

@@ -17,18 +17,24 @@ final class ProcessTap {
         var tapName: String = "bootlegger"
     }
 
-    /// A block invoked on Core Audio's realtime thread for every captured slice.
+    /// A block invoked on Core Audio's realtime thread for every captured slice of
+    /// interleaved samples, always in `format`.
     ///
     /// - Warning: Runs under realtime constraints. It must not allocate, lock,
     ///   or call into Objective-C. `RingBuffer.write` is the only thing we do here.
-    typealias SinkBlock = (
-        _ buffers: UnsafePointer<AudioBufferList>,
-        _ frames: AVAudioFrameCount,
-        _ hostTime: UInt64
-    ) -> Void
+    typealias SinkBlock = (_ samples: UnsafePointer<Float>, _ frames: Int) -> Void
 
-    private(set) var streamDescription = AudioStreamBasicDescription()
+    /// What the sink receives. Fixed by the first `prepare`, so it holds even if a
+    /// later output device runs at another rate.
     private(set) var format: AVAudioFormat!
+    /// The tap's own current format, which follows the output device.
+    private var streamDescription = AudioStreamBasicDescription()
+
+    /// Called on the main queue when the system's output device, or the tap's
+    /// format, changes.
+    var onOutputChange: (() -> Void)?
+    private var sink: SinkBlock?
+    private var isWatchingOutput = false
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
@@ -60,10 +66,11 @@ final class ProcessTap {
         guard let format = AVAudioFormat(streamDescription: &streamDescription) else {
             throw BootleggerError.unsupportedTapFormat(streamDescription)
         }
-        self.format = format
+        if self.format == nil { self.format = format }
 
         let tapUID: String = try tapID.readString(kAudioTapPropertyUID, name: "tap UID")
         aggregateID = try makeAggregateDevice(tapUID: tapUID)
+        try watchForOutputChanges()
 
         log.info("Tap ready: \(format.sampleRate, privacy: .public) Hz, \(format.channelCount, privacy: .public) ch")
     }
@@ -71,15 +78,31 @@ final class ProcessTap {
     func start(sink: @escaping SinkBlock) throws {
         precondition(aggregateID != kAudioObjectUnknown, "start before prepare")
         guard !running else { return }
+        self.sink = sink
+
+        let channels = Int(streamDescription.mChannelsPerFrame)
+        guard channels == Int(format.channelCount) else {
+            throw BootleggerError.unsupportedTapFormat(streamDescription)
+        }
+        let resampler =
+            streamDescription.mSampleRate == format.sampleRate
+            ? nil
+            : try Resampler(
+                from: streamDescription.mSampleRate, to: format.sampleRate, channels: channels)
 
         try check(
             AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil) {
-                _, inInputData, inInputTime, _, _ in
-                sink(
-                    inInputData,
-                    AVAudioFrameCount(inInputData.pointee.mBuffers.mDataByteSize)
-                        / AVAudioFrameCount(max(1, self.streamDescription.mBytesPerFrame)),
-                    inInputTime.pointee.mHostTime)
+                _, inInputData, _, _, _ in
+                let buffer = inInputData.pointee.mBuffers
+                guard let data = buffer.mData else { return }
+                let samples = UnsafePointer(data.assumingMemoryBound(to: Float.self))
+                let frames = Int(buffer.mDataByteSize) / (channels * MemoryLayout<Float>.size)
+                if let resampler {
+                    let converted = resampler.convert(samples, frames: frames)
+                    if converted.frames > 0 { sink(converted.samples, converted.frames) }
+                } else {
+                    sink(samples, frames)
+                }
             },
             "create IOProc")
 
@@ -87,9 +110,48 @@ final class ProcessTap {
         running = true
     }
 
+    /// Whether the tap's format has moved on from the one capture was set up for.
+    var formatIsStale: Bool {
+        guard tapID != kAudioObjectUnknown,
+            let current: AudioStreamBasicDescription = try? tapID.read(
+                kAudioTapPropertyFormat, name: "tap format")
+        else { return true }
+        return current.mSampleRate != streamDescription.mSampleRate
+            || current.mChannelsPerFrame != streamDescription.mChannelsPerFrame
+    }
+
+    /// Rebuilds the tap around the current output device and carries on feeding the
+    /// same sink in the same format. Audio played meanwhile is lost.
+    func reconnect() throws {
+        guard let sink else { return }
+        try stop()
+        do {
+            try prepare()
+            try start(sink: sink)
+        } catch {
+            // Leave nothing half-built, so that a retry starts clean.
+            try? stop()
+            throw error
+        }
+    }
+
+    private func watchForOutputChanges() throws {
+        let notify: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.onOutputChange?() }
+        // The tap is new each time, and its listener goes away with it.
+        var format = AudioObjectID.address(kAudioTapPropertyFormat)
+        try check(
+            AudioObjectAddPropertyListenerBlock(tapID, &format, .main, notify), "watch tap format")
+        guard !isWatchingOutput else { return }
+        var output = AudioObjectID.address(kAudioHardwarePropertyDefaultOutputDevice)
+        try check(
+            AudioObjectAddPropertyListenerBlock(.system, &output, .main, notify),
+            "watch output device")
+        isWatchingOutput = true
+    }
+
     func stop() throws {
-        if running, let ioProcID {
-            AudioDeviceStop(aggregateID, ioProcID)
+        if let ioProcID {
+            if running { AudioDeviceStop(aggregateID, ioProcID) }
             AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
             self.ioProcID = nil
             running = false
@@ -132,26 +194,16 @@ final class ProcessTap {
     }
 
     private func makeAggregateDevice(tapUID: String) throws -> AudioObjectID {
-        // The aggregate needs a real output device as its clock master; use whatever
-        // the system is currently playing through.
-        let outputDevice: AudioObjectID = try AudioObjectID.system.read(
-            kAudioHardwarePropertyDefaultOutputDevice, name: "default output device")
-        let outputUID = try outputDevice.readString(
-            kAudioDevicePropertyDeviceUID, name: "output device UID")
-
+        // Deliberately contains no output device. The tap supplies its own clock, and
+        // tying capture to a device would end it when that device is unplugged.
         let description: [String: Any] = [
             kAudioAggregateDeviceNameKey: "bootlegger capture",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
-            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,
             kAudioAggregateDeviceTapAutoStartKey: true,
-            kAudioAggregateDeviceSubDeviceListKey: [
-                [kAudioSubDeviceUIDKey: outputUID]
-            ],
             kAudioAggregateDeviceTapListKey: [
                 [
-                    kAudioSubTapDriftCompensationKey: true,
                     kAudioSubTapUIDKey: tapUID,
                 ]
             ],
