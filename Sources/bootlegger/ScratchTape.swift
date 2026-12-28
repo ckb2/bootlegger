@@ -18,6 +18,8 @@ final class ScratchTape: @unchecked Sendable {
     }
 
     private let state: Mutex<State>
+    /// Serialises compactions, the only thing that swaps the file.
+    private let compaction = Mutex(())
     private let directory: URL
     let channels: Int
     let sampleRate: Double
@@ -102,39 +104,64 @@ final class ScratchTape: @unchecked Sendable {
     // MARK: - Compaction
 
     /// Discards audio before `frame`, which no pending song needs any more.
+    ///
+    /// The kept audio is copied to a fresh file in two passes so the writer
+    /// thread is never held up for long: the bulk is copied without the lock
+    /// (appends only ever land past it), then the lock is taken just to copy
+    /// whatever arrived meanwhile and swap files. Holding the lock for the whole
+    /// copy could stall appends long enough to overflow the ring buffer when a
+    /// lot of audio is kept, as it is while a long clip is still open.
     func compact(discardingBefore frame: Int64) throws {
-        try state.withLock { current in
-            guard frame > current.baseFrame else { return }
-            let keep = max(0, current.framesWritten - frame)
-            let (descriptor, url) = try Self.makeFile(in: directory)
-
-            if keep > 0 {
-                var remaining = Int(keep) * bytesPerFrame
-                var sourceOffset = (frame - current.baseFrame) * Int64(bytesPerFrame)
-                var destinationOffset: off_t = 0
-                var buffer = [UInt8](repeating: 0, count: 1 << 20)
-
-                while remaining > 0 {
-                    let chunk = min(remaining, buffer.count)
-                    let moved: Int = try buffer.withUnsafeMutableBytes { raw in
-                        let count = pread(current.descriptor, raw.baseAddress!, chunk, off_t(sourceOffset))
-                        guard count > 0 else { throw BootleggerError.encoder("compaction read failed") }
-                        guard pwrite(descriptor, raw.baseAddress!, count, destinationOffset) == count else {
-                            throw BootleggerError.encoder("compaction write failed")
-                        }
-                        return count
-                    }
-                    remaining -= moved
-                    sourceOffset += Int64(moved)
-                    destinationOffset += off_t(moved)
-                }
+        try compaction.withLock { _ in
+            let (oldDescriptor, oldBase, snapshotEnd) = state.withLock {
+                ($0.descriptor, $0.baseFrame, $0.framesWritten)
             }
+            let frame = min(frame, snapshotEnd)
+            guard frame > oldBase else { return }
+            let (descriptor, url) = try Self.makeFile(in: directory)
+            let bytesPerFrame = Int64(self.bytesPerFrame)
 
-            close(current.descriptor)
-            try? FileManager.default.removeItem(at: current.url)
-            current.descriptor = descriptor
-            current.url = url
-            current.baseFrame = frame
+            do {
+                try Self.copy(
+                    from: oldDescriptor, at: (frame - oldBase) * bytesPerFrame,
+                    to: descriptor, at: 0, bytes: (snapshotEnd - frame) * bytesPerFrame)
+
+                try state.withLock { current in
+                    try Self.copy(
+                        from: current.descriptor, at: (snapshotEnd - oldBase) * bytesPerFrame,
+                        to: descriptor, at: (snapshotEnd - frame) * bytesPerFrame,
+                        bytes: (current.framesWritten - snapshotEnd) * bytesPerFrame)
+                    close(current.descriptor)
+                    try? FileManager.default.removeItem(at: current.url)
+                    current.descriptor = descriptor
+                    current.url = url
+                    current.baseFrame = frame
+                }
+            } catch {
+                close(descriptor)
+                try? FileManager.default.removeItem(at: url)
+                throw error
+            }
+        }
+    }
+
+    private static func copy(
+        from source: Int32, at sourceOffset: Int64, to destination: Int32, at destinationOffset: Int64,
+        bytes: Int64
+    ) throws {
+        guard bytes > 0 else { return }
+        var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        var done: Int64 = 0
+        while done < bytes {
+            let chunk = Int(min(Int64(buffer.count), bytes - done))
+            try buffer.withUnsafeMutableBytes { raw in
+                let count = pread(source, raw.baseAddress!, chunk, off_t(sourceOffset + done))
+                guard count > 0 else { throw BootleggerError.encoder("compaction read failed") }
+                guard pwrite(destination, raw.baseAddress!, count, off_t(destinationOffset + done)) == count else {
+                    throw BootleggerError.encoder("compaction write failed")
+                }
+                done += Int64(count)
+            }
         }
     }
 
