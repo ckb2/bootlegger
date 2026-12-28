@@ -343,7 +343,9 @@ still done in the Yoto app.
 - **Changing output device mid-song.** Recording carries on when you plug in
   headphones or switch speakers, but Music itself may hiccup at the switch, and
   bootlegger may have to reconnect. The song playing at that moment is saved with a
-  warning that it may contain a skip.
+  warning that it may contain a skip. With other sources, a reconnect can leave a
+  short gap that splits a clip; lengths in the album file let bootlegger join it
+  again, or the report suggests the `--join`.
 - **Gapless albums.** With no silence between tracks there is nothing to snap
   to, so cuts rest on the position anchor alone — accurate to a few
   milliseconds, but not sample-exact.

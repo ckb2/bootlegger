@@ -54,6 +54,10 @@ final class ClipRecorder: @unchecked Sendable {
     private var silenceWarned = false
     private var noAudioWarned = false
     private let startTime = Date()
+    // Main queue only: the tap is rebuilt there when the output device changes.
+    private var outputChanges = 0
+    private var needsReconnect = false
+    private var stopping = false
 
     /// Recent audio kept while no clip is open, so a clip's first frames are
     /// still on the tape when the detector reports that it began.
@@ -86,14 +90,12 @@ final class ClipRecorder: @unchecked Sendable {
 
     func start() throws {
         startWriterThread()
-        try tap.start { [ring, capturedFrames] bufferList, frames, _ in
+        let channels = tape.channels
+        try tap.start { [ring, capturedFrames] samples, frames in
             // Realtime thread: copy into the ring and leave. No allocation, no locks, no I/O.
-            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferList))
-            guard let first = buffers.first, let data = first.mData else { return }
-            let accepted = ring.write(
-                data.assumingMemoryBound(to: Float.self), count: Int(frames) * Int(first.mNumberChannels))
-            if accepted { capturedFrames.add(Int64(frames)) }
+            if ring.write(samples, count: frames * channels) { capturedFrames.add(Int64(frames)) }
         }
+        tap.onOutputChange = { [weak self] in self?.outputChanged() }
 
         let timer = DispatchSource.makeTimerSource(queue: control)
         timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
@@ -106,6 +108,9 @@ final class ClipRecorder: @unchecked Sendable {
     func stop() {
         timer?.cancel()
         timer = nil
+        stopping = true
+        tap.onOutputChange = nil
+        outputChanges += 1
         try? tap.stop()
         // The writer drains the ring, closes the open clip and exits.
         keepWriting.set(false)
@@ -119,6 +124,42 @@ final class ClipRecorder: @unchecked Sendable {
             Log.warn("dropped \(dropped / max(1, tape.channels)) frames — the disk could not keep up")
         }
         do { try session.markFinished() } catch { Log.error("could not update \(Session.fileName): \(error)") }
+    }
+
+    // MARK: - Output device changes
+
+    /// Headphones plugged in, a speaker gone and so on. Capture is not tied to a
+    /// device and normally rides straight through; it is rebuilt only if it did not,
+    /// because rebuilding loses a moment of audio. Runs on the main queue.
+    private func outputChanged() {
+        outputChanges += 1
+        let change = outputChanges
+        Log.info("output device changed — still recording")
+        if tap.formatIsStale { reconnect() }
+
+        // Look again once the new device has settled; only the last of a burst of
+        // notifications follows through.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, self.outputChanges == change else { return }
+            let before = self.capturedFrames.current
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.outputChanges == change else { return }
+                if self.tap.formatIsStale || self.capturedFrames.current == before { self.reconnect() }
+            }
+        }
+    }
+
+    private func reconnect() {
+        guard !stopping else { return }
+        do {
+            try tap.reconnect()
+            needsReconnect = false
+            Log.debug("reconnected to the source's audio")
+        } catch {
+            // Expected for a moment while no output exists; the timer retries.
+            if !needsReconnect { Log.warn("lost the source's audio, retrying: \(error)") }
+            needsReconnect = true
+        }
     }
 
     // MARK: - Writer thread
@@ -236,6 +277,10 @@ final class ClipRecorder: @unchecked Sendable {
     // MARK: - Status, warnings, idle housekeeping (control queue)
 
     private func tick() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.needsReconnect else { return }
+            self.reconnect()
+        }
         let state = snapshot.withLock { $0 }
         let captured = capturedFrames.current
         let elapsed = Date().timeIntervalSince(startTime)
